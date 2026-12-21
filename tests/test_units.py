@@ -16,6 +16,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 from git_ac import (  # noqa: E402
     BackendSelection,
     CallBudgetBackend,
+    CommitMessageValidationError,
     DEFAULT_CLAUDE_MODEL,
     DEFAULT_CODEX_MODEL,
     DiffUnit,
@@ -205,10 +206,24 @@ class CommitMessageValidationTests(unittest.TestCase):
         for message in (
             "fix: 修正空值處理",
             "docs(readme): 更新安裝說明",
+            "feat(api/v2.0-client_ui)!: 更新介面",
             "chore!: 移除舊版設定",
         ):
             with self.subTest(message=message):
                 self.assertEqual(validate_commit_message(message), message + "\n")
+
+    def test_invalid_scope_requests_omission_with_or_without_forced_type(self) -> None:
+        for scope in ("首頁/沁音", "首頁", "Home", "_api", "two words", ""):
+            for expected_type in (None, "fix"):
+                with self.subTest(scope=scope, expected_type=expected_type):
+                    with self.assertRaisesRegex(CommitMessageValidationError, "請省略 scope") as error:
+                        validate_commit_message(f"feat({scope})!: 調整介面", expected_type)
+                    if scope:
+                        self.assertNotIn(scope, str(error.exception))
+
+    def test_other_title_errors_do_not_blame_valid_scope(self) -> None:
+        with self.assertRaisesRegex(CommitMessageValidationError, "標題不符合"):
+            validate_commit_message("feat(home):新增首頁動態")
 
     def test_rejects_invalid_model_outputs(self) -> None:
         invalid = (
@@ -234,6 +249,21 @@ class CommitMessageValidationTests(unittest.TestCase):
 
 
 class PromptGuidanceTests(unittest.TestCase):
+    def test_scope_is_optional_unless_repairing_invalid_scope(self) -> None:
+        for stage, error in (("final", None), ("repair", "缺少空白行")):
+            with self.subTest(stage=stage):
+                prompt = prompt_for(stage, "diff", validation_error=error)
+                self.assertIn("預設省略 scope", prompt)
+                self.assertIn("明確穩定的英文模組名", prompt)
+                self.assertIn("勿翻譯中文目錄名", prompt)
+                self.assertIn("[a-z0-9][a-z0-9._/-]*", prompt)
+        with self.assertRaises(CommitMessageValidationError) as error:
+            validate_commit_message("feat(首頁): 更新頁面")
+        repair = prompt_for("repair", "diff", validation_error=str(error.exception))
+        self.assertIn("本次必須省略 scope 和括號", repair)
+        self.assertNotIn("可在 type 後加 (scope)", repair)
+        self.assertNotIn("首頁", repair)
+
     def test_type_taxonomy_and_user_guidance_are_added_to_prompt(self) -> None:
         prompt = prompt_for(
             "final",

@@ -881,6 +881,29 @@ class GitAcIntegrationTests(unittest.TestCase):
                 self.assertIn("模型呼叫次數：2", result.stderr)
                 self.assertEqual(self.commit_count(), 0)
 
+    def test_invalid_scope_repairs_once_without_echoing_model_text(self) -> None:
+        (self.repo / "page.txt").write_text("FACT_PAGE\n", encoding="utf-8")
+        self.git("add", "--", "page.txt")
+        before = self.git("write-tree").stdout
+        result = self.run_cli(
+            "-p", "-t", "fix",
+            extra_env={
+                "GIT_AC_FAKE_FINAL_OUTPUT": "feat(首頁/沁音)!: 調整介面",
+                "GIT_AC_FAKE_REPAIR_OUTPUT": "feat!: 調整介面",
+                "GIT_AC_FAKE_FORBIDDEN_PROMPT_TEXT": "首頁/沁音",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "fix!: 調整介面\n")
+        self.assertIn("請省略 scope", result.stderr)
+        self.assertNotIn("首頁/沁音", result.stderr)
+        calls = self.model_calls()
+        self.assertEqual([call["stage"] for call in calls], ["final", "repair"])
+        self.assertFalse(calls[1]["contains_forbidden_prompt_text"])
+        self.assertIn("FACT_PAGE", calls[1]["input_fact_markers"])
+        self.assertEqual(self.git("write-tree").stdout, before)
+        self.assertEqual(self.commit_count(), 0)
+
     def test_repaired_message_creates_exactly_one_commit(self) -> None:
         (self.repo / "repair-commit.txt").write_text("需要提交\n", encoding="utf-8")
         self.git("add", "--", "repair-commit.txt")

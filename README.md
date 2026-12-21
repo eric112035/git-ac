@@ -10,12 +10,13 @@
 
 - 支援 Apple Foundation Models（`afm`）、`aichat`、官方 Codex CLI 與 Claude Code CLI 四種 backend。
 - 預設使用 `aichat`；backend 失敗時中止，不會自動切換服務。
+- 預設請模型省略 scope，例如 `feat: 新增首頁互動預覽`。只有明確、穩定的英文模組名才建議加上 scope，例如 `fix(api): 修正登入逾時`，不要求翻譯中文目錄名。
 - 生成提示要求保留使用者明確指定且有證據支持的名稱／編號；標題放不下時寫入 body。格式驗證通過不代表語意一定正確，可先用 `-p` 檢視。
 - 尊重既有 staged 邊界；預設快速模式最多 final＋一次 repair，超量時明示代表片段與省略量。`-f` 可啟用有預算限制的完整 map-reduce。
 - 可先 preview commit message，或只估算規模與最低模型呼叫數。
 - 可從目前 `HEAD` 的 diff 重新產生並替換 commit message，不納入新的 staged／working tree 內容。
 - 驗證 Conventional Commits 格式、繁體中文內容與 staged snapshot 一致性後才 commit。
-- 首次格式驗證失敗時，會由相同 backend／model 依原始證據自動重產一次；仍不合格就安全中止。
+- 首次格式驗證失敗時，由相同 backend／model 依原始證據重產一次。若 scope 字元不合規，會明確要求省略括號與 scope，將範圍寫入描述。仍不合格就安全中止。
 - aichat／AFM 的 map、reduce 批次逾時時，只拆小失敗批次重試一次；最後仍只建立一個 commit。
 
 ## 前置條件

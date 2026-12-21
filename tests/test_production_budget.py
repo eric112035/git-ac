@@ -56,9 +56,12 @@ class ProductionBudgetTests(unittest.TestCase):
 
     def run_preview(self, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
+        env.pop("GIT_AC_AICHAT_MODEL", None)
+        env.pop("DEFAULT_GIT_AC_LOCAL_MODEL", None)
         env.update(
             {
                 "PATH": str(FAKE_BIN) + os.pathsep + env.get("PATH", ""),
+                "HOME": str(self.case_dir),
                 "GIT_AC_FAKE_LOG": str(self.fake_log),
                 "GIT_AC_FAKE_FINAL_FROM_FACTS": "1",
                 "GIT_AC_MODEL_TIMEOUT": "5",

@@ -89,8 +89,12 @@ LOCKFILE_NAMES = frozenset(
         "yarn.lock",
     }
 )
+SCOPE_PATTERN = r"[a-z0-9][a-z0-9._/-]*"
 TITLE_RE = re.compile(
-    r"^(?P<type>[a-z]+)(?:\((?P<scope>[a-z0-9][a-z0-9._/\-]*)\))?(?P<breaking>!)?: (?P<description>\S.*)$"
+    rf"^(?P<type>[a-z]+)(?:\((?P<scope>{SCOPE_PATTERN})\))?(?P<breaking>!)?: (?P<description>\S.*)$"
+)
+INVALID_SCOPE_ERROR = (
+    "scope 須以小寫英文字母或數字開頭，後續可加 . _ / -。請省略 scope 和括號，將範圍寫入描述。"
 )
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
 FACT_RE = re.compile(r"\bFACT_[A-Za-z0-9_]+\b")
@@ -1012,8 +1016,7 @@ def prompt_for(
                     "內部格式驗證錯誤說明過長，無法建立安全的 repair prompt。"
                 )
             repair_context = (
-                "前次輸出格式錯誤；請只依同一份變更證據重產，不得加入證據外事實。"
-                "前次無效輸出不會提供給你。\n"
+                "前次無效輸出不會提供給你。請只依相同證據重產，修正下列錯誤。\n"
                 f"<VALIDATION_ERROR>{json.dumps(validation_error, ensure_ascii=False)}</VALIDATION_ERROR>\n"
             )
             task_name = "REPAIR"
@@ -1022,12 +1025,19 @@ def prompt_for(
                 raise ValueError("validation_error is only valid for repair stage")
             repair_context = ""
             task_name = "FINAL"
+        if validation_error == INVALID_SCOPE_ERROR:
+            scope_rule = "本次必須省略 scope 和括號。"
+        else:
+            scope_rule = (
+                "預設省略 scope。僅有明確穩定的英文模組名時可在 type 後加 (scope)，勿翻譯中文目錄名。"
+                f"scope 須符合 {SCOPE_PATTERN}。"
+            )
         task = (
             f"TASK: {task_name}\n"
             f"{repair_context}"
             "只輸出一則符合 Conventional Commits 1.0.0 的 commit message，不得加前言、說明或 code fence。\n"
-            "標題格式：<type>[optional scope][!]: <繁體中文描述>。\n"
-            f"type 只能是：{allowed}。type 與技術性 scope 可用英文；description 與 body 使用繁體中文。\n"
+            f"標題格式：<type>[!]: <繁體中文描述>。{scope_rule}\n"
+            f"type 只能是：{allowed}。body 使用繁體中文。\n"
             f"{type_rule}"
             "若使用者明確要求保留識別名稱或編號，須依證據完整列出，不得只留共同前綴或泛稱。"
             "必須保留核心可觀察行為的設定值與預設值（含比例、門檻及數值單位，如 %），以及公開 API 的新舊識別名稱；"
@@ -1655,14 +1665,22 @@ def resolve_commit_type(raw: str | None) -> str | None:
     return parse_type_choice(raw)
 
 
+def match_commit_title(title: str, error: str) -> re.Match[str]:
+    match = TITLE_RE.fullmatch(title)
+    if match:
+        return match
+    scope = re.match(r"[a-z]+\(([^()]*)\)", title)
+    if scope and not re.fullmatch(SCOPE_PATTERN, scope.group(1)):
+        raise CommitMessageValidationError(INVALID_SCOPE_ERROR)
+    raise CommitMessageValidationError(error)
+
+
 def force_commit_type(message: str, expected_type: str) -> str:
     clean = message.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not clean:
         return clean
     first_line, separator, remainder = clean.partition("\n")
-    match = TITLE_RE.fullmatch(first_line)
-    if not match:
-        raise CommitMessageValidationError("無法在模型輸出中套用使用者指定的 commit type。")
+    match = match_commit_title(first_line, "無法在模型輸出中套用使用者指定的 commit type。")
     start, end = match.span("type")
     rewritten = first_line[:start] + expected_type + first_line[end:]
     return rewritten + (separator + remainder if separator else "")
@@ -1680,9 +1698,7 @@ def validate_commit_message(message: str, expected_type: str | None = None) -> s
         raise CommitMessageValidationError("commit message 不得包含 code fence。")
 
     lines = clean.splitlines()
-    match = TITLE_RE.fullmatch(lines[0])
-    if not match:
-        raise CommitMessageValidationError("commit message 標題不符合 Conventional Commits 格式。")
+    match = match_commit_title(lines[0], "commit message 標題不符合 Conventional Commits 格式。")
     if match.group("type") not in ALLOWED_TYPES:
         raise CommitMessageValidationError("commit message 使用未允許的 type。")
     if expected_type is not None and match.group("type") != expected_type:
