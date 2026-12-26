@@ -7,8 +7,11 @@ import argparse
 import base64
 import binascii
 import hashlib
-from contextlib import contextmanager
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+from functools import cached_property
 import json
 import os
 from pathlib import Path
@@ -19,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from dataclasses import dataclass
@@ -39,7 +43,10 @@ FAST_MAX_TIME = 120
 FULL_MAX_TIME = 300
 MAX_USER_MESSAGE_BYTES = 4_096
 MAX_MODEL_ID_LENGTH = 512
-MAX_REPORTED_FILES = 100
+MAX_REPORTED_FILES = 10
+DIFF_WORKERS = 8
+FAST_FRAGMENT_BYTES = 1024
+PROMPT_END = "\n</UNTRUSTED_DATA>\n"
 MAX_REPAIR_VALIDATION_ERROR_BYTES = 160
 BACKEND_NAMES = frozenset({"afm", "aichat", "codex", "claude"})
 CODEX_CONFIG_OVERRIDES = (
@@ -116,6 +123,37 @@ class AnalysisTimeoutError(GitAcError):
     """The whole analysis expired; never eligible for generation recovery."""
 
 
+class AnalysisProgress:
+    """Only the main thread reports progress. Commit and hooks run after finish()."""
+
+    def __init__(self) -> None:
+        self.started = self.phase_start = self.last_update = time.monotonic()
+        self.phase = "初始化"
+        self.detail = ""
+        self.timings: list[str] = []
+        self.calls_reported = False
+
+    def begin(self, phase: str, detail: str = "") -> None:
+        now = time.monotonic()
+        self.timings.append(f"{self.phase} {now - self.phase_start:.2f}s")
+        self.phase, self.detail = phase, detail
+        self.phase_start = self.last_update = now
+        print(f"正在{phase}{detail}…", file=sys.stderr, flush=True)
+
+    def update(self, detail: str) -> None:
+        self.detail = detail
+        now = time.monotonic()
+        if now - self.last_update >= 1:
+            print(f"正在{self.phase}{detail}（{now - self.phase_start:.1f} 秒）", file=sys.stderr, flush=True)
+            self.last_update = now
+
+    def finish(self) -> None:
+        check_analysis_time()
+        now = time.monotonic()
+        self.timings.append(f"{self.phase} {now - self.phase_start:.2f}s")
+        print(f"分析完成，共 {now - self.started:.2f} 秒（{'、'.join(self.timings)}）", file=sys.stderr)
+
+
 @dataclass(frozen=True)
 class AnalysisDeadline:
     expires: float
@@ -123,7 +161,7 @@ class AnalysisDeadline:
     def remaining(self) -> float:
         remaining = self.expires - time.monotonic()
         if remaining <= 0:
-            raise AnalysisTimeoutError("AI 分析已達總時間上限；已中止，請以 -T 提高秒數後重試。")
+            raise AnalysisTimeoutError("分析已達總時間上限，請以 -T 提高秒數後重試。")
         return remaining
 
 
@@ -146,7 +184,10 @@ def check_analysis_time() -> None:
         _analysis_deadline.remaining()
 
 
-def communicate_process(process: subprocess.Popen, data: str | bytes | None, timeout: float | None):
+def communicate_process(
+    process: subprocess.Popen, data: str | bytes | None, timeout: float | None,
+    *, cancelled: threading.Event | None = None,
+):
     deadline = _analysis_deadline
     remaining = None
     try:
@@ -154,7 +195,10 @@ def communicate_process(process: subprocess.Popen, data: str | bytes | None, tim
         effective = min(timeout, remaining) if timeout is not None and remaining is not None else (
             remaining if remaining is not None else timeout
         )
-        result = process.communicate(data, timeout=effective)
+        if cancelled is None:
+            result = process.communicate(data, timeout=effective)
+        else:
+            result = communicate_diff(process, cancelled)
         check_analysis_time()
         return result
     except BaseException as exc:
@@ -172,20 +216,37 @@ def communicate_process(process: subprocess.Popen, data: str | bytes | None, tim
         process.communicate()
         if isinstance(exc, subprocess.TimeoutExpired) and deadline is not None:
             if remaining is not None and (timeout is None or remaining <= timeout):
-                raise AnalysisTimeoutError("AI 分析已達總時間上限；模型程序已清理，請以 -T 提高秒數後重試。") from exc
+                raise AnalysisTimeoutError("分析已達總時間上限，請以 -T 提高秒數後重試。") from exc
         raise
 
 
-def run_external(command: Sequence[str], **kwargs) -> subprocess.CompletedProcess:
+def communicate_diff(process: subprocess.Popen, cancelled: threading.Event):
+    """Let the launching worker alone reap its process group, even on sibling failure."""
+    while not cancelled.is_set():
+        remaining = _analysis_deadline.remaining() if _analysis_deadline else None
+        try:
+            # Git patch reads have no stdin payload or separate single-call timeout.
+            return process.communicate(timeout=min(0.2, remaining) if remaining is not None else 0.2)
+        except subprocess.TimeoutExpired:
+            # communicate() retains partial output across waits.
+            check_analysis_time()
+    raise GitAcError("已取消讀取 diff。")
+
+
+def run_external(
+    command: Sequence[str], *, cancelled: threading.Event | None = None, **kwargs,
+) -> subprocess.CompletedProcess:
     """Apply the analysis deadline to Git and backend preflight subprocesses."""
-    if _analysis_deadline is None:
+    if _analysis_deadline is None and cancelled is None:
         return subprocess.run(command, **kwargs)
     check_analysis_time()
+    if cancelled is not None and cancelled.is_set():
+        raise GitAcError("已取消讀取 diff。")
     data = kwargs.pop("input", None)
     timeout = kwargs.pop("timeout", None)
     check = kwargs.pop("check", False)
     with subprocess.Popen(command, stdin=subprocess.PIPE, start_new_session=True, **kwargs) as process:
-        stdout, stderr = communicate_process(process, data, timeout)
+        stdout, stderr = communicate_process(process, data, timeout, cancelled=cancelled)
         result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
     if check:
         result.check_returncode()
@@ -196,6 +257,7 @@ def run_external(command: Sequence[str], **kwargs) -> subprocess.CompletedProces
 class TokenBudget:
     count: Callable[[str], int]
     limit: int = AFM_PROMPT_TOKENS
+    count_parts: Callable[[Iterator[str]], int] | None = None
 
 
 PromptBudget = int | TokenBudget
@@ -205,6 +267,7 @@ PromptBudget = int | TokenBudget
 class FileChange:
     status: str
     paths: tuple[str, ...]
+    same_blob: bool = False
 
     @property
     def display_path(self) -> str:
@@ -224,6 +287,12 @@ class DiffUnit:
     original_bytes: int | None = None
     asset_count: int = 0
 
+    @cached_property
+    def prepared_bytes(self) -> int:
+        if self.original_bytes is not None and not self.asset_count and not self.exclusion_reason:
+            return self.original_bytes
+        return utf8_size(self.text)
+
 
 @dataclass(frozen=True)
 class MessagePlan:
@@ -232,6 +301,8 @@ class MessagePlan:
     sampled: bool = False
     included_bytes: tuple[int, ...] = ()
     omitted_paths: int = 0
+    sampled_lines: int = 0
+    sampled_fragments: int = 0
 
     @property
     def map_chunks(self) -> int:
@@ -320,6 +391,8 @@ class CallBudgetBackend:
         self.progress(f"{stage} 呼叫 #{self.calls_used}：輸入 {utf8_size(prompt)} UTF-8 bytes。")
         try:
             return self.backend.invoke(prompt, stage)
+        except AnalysisTimeoutError as exc:
+            raise AnalysisTimeoutError(f"{exc}（{stage} 呼叫 #{self.calls_used}）") from exc
         finally:
             self.progress(
                 f"{stage} 呼叫 #{self.calls_used} 結束："
@@ -329,7 +402,22 @@ class CallBudgetBackend:
 
 
 def utf8_size(value: str) -> int:
-    return len(value.encode("utf-8"))
+    if value.isascii():
+        return len(value)
+    if len(value) <= 65536:
+        return len(value.encode("utf-8"))
+    return utf8_range_size(value, 0, len(value))
+
+
+def utf8_range_size(value: str, start: int, end: int) -> int:
+    """Count bytes without allocating a second copy of a large line or patch."""
+    if value.isascii():
+        return end - start
+    total = 0
+    for offset in range(start, end, 65536):
+        check_analysis_time()
+        total += len(value[offset:min(offset + 65536, end)].encode("utf-8"))
+    return total
 
 
 def git_ac_config_path() -> Path:
@@ -647,7 +735,7 @@ def ensure_diff_source_unchanged(
         return
     if source.kind == "head":
         raise GitAcError("分析期間 HEAD 已改變；已中止，請檢查目前 commit 後重試。")
-    raise GitAcError("模型處理期間 staged snapshot 已改變；已中止，請檢查 index 後重試。")
+    raise GitAcError("分析期間 staged snapshot 已改變，請檢查 index 後重試。")
 
 
 def parse_name_status_z(raw: bytes) -> list[FileChange]:
@@ -659,27 +747,37 @@ def parse_name_status_z(raw: bytes) -> list[FileChange]:
     while index < len(fields):
         status = fields[index].decode("ascii", errors="replace")
         index += 1
+        same_blob = False
+        if status.startswith(":"):
+            # --raw -z adds modes and object IDs before the same status/path records.
+            parts = status.split()
+            if len(parts) != 5:
+                raise GitAcError("Git raw diff 輸出不完整，無法安全解析變更檔案。")
+            same_blob = parts[2] == parts[3]
+            status = parts[4]
         path_count = 2 if status.startswith(("R", "C")) else 1
         if index + path_count > len(fields):
             raise GitAcError("Git name-status 輸出不完整，無法安全解析變更檔案。")
         paths = tuple(os.fsdecode(item) for item in fields[index : index + path_count])
-        changes.append(FileChange(status=status, paths=paths))
+        changes.append(FileChange(status=status, paths=paths, same_blob=same_blob))
         index += path_count
     return changes
 
 
-def list_changes(
+def read_diff_list(
     repo: Path,
     source: DiffSource,
-    environment: Mapping[str, str] | None = None,
-) -> list[FileChange]:
+    environment: Mapping[str, str] | None,
+    option: str,
+) -> bytes:
     try:
         result = run_external(
             [
                 "git",
                 "diff",
-                "--name-status",
+                option,
                 "-z",
+                "--no-abbrev",
                 "--find-renames",
                 "--no-ext-diff",
                 *source.arguments,
@@ -694,13 +792,48 @@ def list_changes(
     except FileNotFoundError as exc:
         raise GitAcError("找不到 git；請先安裝 Git 後重試。") from exc
     if result.returncode != 0:
-        raise GitAcError(f"Git diff 檔案列舉失敗（exit code {result.returncode}）。")
-    changes = parse_name_status_z(result.stdout)
+        raise GitAcError(f"Git diff {option} 失敗（exit code {result.returncode}）。")
+    return result.stdout
+
+
+def list_changes(
+    repo: Path,
+    source: DiffSource,
+    environment: Mapping[str, str] | None = None,
+) -> list[FileChange]:
+    changes = parse_name_status_z(read_diff_list(repo, source, environment, "--raw"))
     if not changes:
         if source.kind == "head":
             raise GitAcError("目前 HEAD commit 沒有可分析的 diff。")
         raise GitAcError("沒有可分析的 staged 變更。")
     return changes
+
+
+def binary_changes(raw: bytes, changes: Sequence[FileChange]) -> set[tuple[str, ...]]:
+    """Match --numstat -z by full path tuple, never by display name or position."""
+    if not raw.endswith(b"\0"):
+        raise GitAcError("Git numstat 輸出不完整，無法判斷二進位檔案。")
+    fields = iter(raw.split(b"\0")[:-1])
+    remaining = {change.paths for change in changes}
+    binary = set()
+    for record in fields:
+        check_analysis_time()
+        # A rename has an empty third field followed by two NUL-delimited paths.
+        try:
+            added, deleted, path = record.split(b"\t", 2)
+            paths = (os.fsdecode(path),) if path else (os.fsdecode(next(fields)), os.fsdecode(next(fields)))
+        except (ValueError, StopIteration) as exc:
+            raise GitAcError("Git numstat 輸出不完整，無法判斷二進位檔案。") from exc
+        if paths not in remaining:
+            raise GitAcError("Git numstat 與變更清單不一致，請檢查 snapshot 後重試。")
+        remaining.remove(paths)
+        if added == deleted == b"-":
+            binary.add(paths)
+        elif not (added.isdigit() and deleted.isdigit()):
+            raise GitAcError("Git numstat 行數無效，無法判斷二進位檔案。")
+    if remaining:
+        raise GitAcError("Git numstat 缺少變更檔案，請檢查 snapshot 後重試。")
+    return binary
 
 
 def is_content_excluded(change: FileChange) -> str | None:
@@ -719,10 +852,13 @@ def read_change_diff(
     change: FileChange,
     source: DiffSource,
     environment: Mapping[str, str] | None = None,
+    *,
+    cancelled: threading.Event | None = None,
 ) -> bytes:
     result = run_external(
         [
             "git",
+            "--literal-pathspecs",
             "diff",
             "--no-color",
             "--no-ext-diff",
@@ -733,6 +869,7 @@ def read_change_diff(
             *change.paths,
         ],
         cwd=repo,
+        cancelled=cancelled,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -741,6 +878,42 @@ def read_change_diff(
     if result.returncode != 0:
         raise GitAcError(f"讀取 diff 失敗：{change.display_path}")
     return result.stdout
+
+
+def binary_headers(
+    repo: Path, source: DiffSource, environment: Mapping[str, str] | None,
+    changes: Sequence[FileChange],
+) -> dict[tuple[str, ...], bytes]:
+    """Keep metadata-only patches and generated byte counts without per-image reads."""
+    headers = {}
+    start = 0
+    while start < len(changes):
+        paths: list[str] = []
+        end, size = start, 0
+        while end < len(changes) and size < 64 * 1024:
+            paths.extend(changes[end].paths)
+            size += sum(len(os.fsencode(p)) + 1 for p in changes[end].paths)
+            end += 1
+        result = run_external(
+            ["git", "--literal-pathspecs", "diff", "--raw", "-z", "--patch", "--no-color",
+             "--no-ext-diff", "--find-renames", "--unified=3", *source.arguments, "--", *paths],
+            cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment,
+        )
+        raw, separator, body = result.stdout.partition(b"\0\0")
+        if result.returncode or not separator or parse_name_status_z(raw) != list(changes[start:end]):
+            raise GitAcError("Git 二進位檔案標頭與變更清單不一致，請檢查 snapshot 後重試。")
+        # Read paths from the NUL-delimited records above, never from quoted patch lines.
+        patches = iter(re.split(rb"(?m)(?=^diff --git )", body)[1:])
+        for change in changes[start:end]:
+            # A type change is represented by a deletion followed by an addition.
+            parts = [next(patches, b"") for _ in range(2 if change.status == "T" else 1)]
+            if not all(parts):
+                raise GitAcError("Git 二進位檔案標頭不完整。")
+            headers[change.paths] = b"".join(parts)
+        if next(patches, None) is not None:
+            raise GitAcError("Git 二進位檔案標頭數量不一致。")
+        start = end
+    return headers
 
 
 def diff_is_binary(diff: bytes) -> bool:
@@ -845,55 +1018,117 @@ def generated_paths(
     }
 
 
+def make_diff_unit(change: FileChange, exclusion: str | None, diff: bytes | None = None) -> DiffUnit:
+    path_label = json.dumps(change.display_path, ensure_ascii=False)
+    heading = f"檔案：{path_label}\nGit 狀態：{change.status}"
+    prefix = f"{heading}\nDiff：\n"
+    if exclusion is None:
+        if diff is None:
+            raise GitAcError("缺少待分析的文字 diff。")
+        if not diff_is_binary(diff):
+            text = prefix + diff.decode("utf-8", errors="replace")
+            original_bytes = utf8_size(text)
+            text, asset_count = compact_media_assets(text)
+            additions, deletions = diff_line_counts(diff)
+            return DiffUnit(
+                source=change.display_path, text=text, status=change.status,
+                additions=additions, deletions=deletions,
+                original_bytes=original_bytes, asset_count=asset_count,
+            )
+        exclusion = "二進位檔案"
+        diff = None
+    text = f"{heading}\n內容：未展開（{exclusion}）"
+    return DiffUnit(
+        source=change.display_path, text=text, status=change.status, exclusion_reason=exclusion,
+        original_bytes=utf8_size(text) if diff is None else utf8_size(prefix) + len(diff),
+    )
+
+
 def build_diff_units(
     repo: Path,
     changes: Sequence[FileChange],
     source: DiffSource,
     environment: Mapping[str, str] | None = None,
+    *,
+    progress: AnalysisProgress | None = None,
 ) -> list[DiffUnit]:
-    units: list[DiffUnit] = []
     generated = generated_paths(repo, changes, source, environment)
-    for change in changes:
-        check_analysis_time()
-        path_label = json.dumps(change.display_path, ensure_ascii=False)
-        heading = f"檔案：{path_label}\nGit 狀態：{change.status}"
-        exclusion = is_content_excluded(change)
-        if change.paths[-1] in generated:
-            exclusion = "linguist-generated 建置產物"
-        asset_count = 0
-        original_bytes = None
-        if exclusion:
-            text = f"{heading}\n內容：未展開（{exclusion}）"
-            if change.paths[-1] in generated:
-                diff = read_change_diff(repo, change, source, environment)
-                original_bytes = utf8_size(f"{heading}\nDiff：\n") + len(diff)
-            additions = 0
-            deletions = 0
-        else:
-            diff = read_change_diff(repo, change, source, environment)
-            if diff_is_binary(diff):
-                exclusion = "二進位檔案"
-                text = f"{heading}\n內容：未展開（{exclusion}）"
-                additions = 0
-                deletions = 0
-            else:
-                text = f"{heading}\nDiff：\n{diff.decode('utf-8', errors='replace')}"
-                original_bytes = utf8_size(text)
-                text, asset_count = compact_media_assets(text)
-                additions, deletions = diff_line_counts(diff)
-        units.append(
-            DiffUnit(
-                source=change.display_path,
-                text=text,
-                exclusion_reason=exclusion,
-                additions=additions,
-                deletions=deletions,
-                status=change.status,
-                original_bytes=original_bytes if original_bytes is not None else utf8_size(text),
-                asset_count=asset_count,
-            )
+    binary = binary_changes(read_diff_list(repo, source, environment, "--numstat"), changes)
+    # Git marks unchanged binary blobs as -/- even for pure renames and chmod.
+    headers = binary_headers(repo, source, environment, [
+        c for c in changes if c.paths in binary and (
+            c.paths[-1] in generated or (c.same_blob and not is_content_excluded(c))
         )
-    return units
+    ])
+    units: dict[int, DiffUnit] = {}
+    jobs: list[tuple[int, str | None]] = []
+    for index, change in enumerate(changes):
+        check_analysis_time()
+        is_generated = change.paths[-1] in generated
+        exclusion = "linguist-generated 建置產物" if is_generated else is_content_excluded(change)
+        if change.paths in headers:
+            units[index] = make_diff_unit(change, exclusion, headers.pop(change.paths))
+            continue
+        if change.paths in binary:
+            exclusion = exclusion or "二進位檔案"
+        elif not exclusion or is_generated:
+            # Generated text needs the original patch length for the existing size metrics.
+            jobs.append((index, exclusion))
+            continue
+        units[index] = make_diff_unit(change, exclusion)
+
+    total = len(jobs)
+    if progress:
+        print(f"分類完成，共 {len(changes)} 個檔案，二進位 {len(binary)} 個，需讀取 diff {total} 個。", file=sys.stderr)
+    if not jobs:
+        return list(units.values())
+    if progress:
+        progress.begin("讀取 diff 與整理文字", f" 0/{total}")
+
+    # Bound both running processes and unread results. Do not queue the entire snapshot.
+    cancelled = threading.Event()
+    pending = {}
+    completed = submitted = 0
+    waiting = preparing = 0.0
+    with ThreadPoolExecutor(max_workers=DIFF_WORKERS) as pool:
+        try:
+            while completed < total:
+                check_analysis_time()
+                while submitted < total and len(pending) < DIFF_WORKERS:
+                    index, exclusion = jobs[submitted]
+                    future = pool.submit(
+                        read_change_diff, repo, changes[index], source, environment, cancelled=cancelled,
+                    )
+                    pending[future] = (index, exclusion)
+                    submitted += 1
+                started = time.monotonic()
+                done, _ = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                waiting += time.monotonic() - started
+                while done:
+                    future = done.pop()
+                    index, exclusion = pending.pop(future)
+                    diff = future.result()
+                    del future
+                    if progress:
+                        progress.update(f" {completed}/{total}")
+                    started = time.monotonic()
+                    units[index] = make_diff_unit(changes[index], exclusion, diff)
+                    preparing += time.monotonic() - started
+                    del diff
+                    completed += 1
+                if progress:
+                    progress.update(f" {completed}/{total}")
+        except BaseException as exc:
+            # Stop running children before the executor waits for workers on exit.
+            cancelled.set()
+            for future in pending:
+                future.cancel()
+            if isinstance(exc, OSError):
+                raise GitAcError("無法執行 Git diff，已中止分析。") from exc
+            raise
+    if progress:
+        print(f"已處理 {completed}/{total}，等待 diff {waiting:.2f} 秒，整理文字 {preparing:.2f} 秒。", file=sys.stderr)
+    return [units[index] for index in range(len(changes))]
 
 
 @contextmanager
@@ -930,29 +1165,38 @@ def simulated_staged_environment(repo: Path) -> Iterator[Mapping[str, str]]:
 
 
 def report_change_selection(
-    changes: Sequence[FileChange],
-    units: Sequence[DiffUnit],
-    emit: Callable[[str], None],
+    units: Sequence[DiffUnit], plan: MessagePlan, emit: Callable[[str], None], selection_known: bool,
 ) -> None:
-    if len(changes) != len(units):
-        raise GitAcError("內部 staged 檔案與 diff 單元數量不一致。")
-    included = [(change, unit) for change, unit in zip(changes, units) if unit.exclusion_reason is None]
-    excluded = [(change, unit) for change, unit in zip(changes, units) if unit.exclusion_reason is not None]
-
-    def emit_group(title: str, rows: Sequence[tuple[FileChange, DiffUnit]]) -> None:
+    included = [(i, unit) for i, unit in enumerate(units) if not unit.exclusion_reason]
+    excluded = [(i, unit) for i, unit in enumerate(units) if unit.exclusion_reason]
+    for title, rows in (
+        ("納入 AI 文字分析的檔案", included),
+        ("排除完整內容、只提供狀態與路徑的檔案", excluded),
+    ):
         if not rows:
-            return
+            continue
         emit(f"{title}（{len(rows)}）：")
-        for change, unit in rows[:MAX_REPORTED_FILES]:
-            path = json.dumps(change.display_path, ensure_ascii=False)
-            reason = f"（{unit.exclusion_reason}）" if unit.exclusion_reason else ""
-            emit(f"  {change.status} {path}{reason}")
+        for index, unit in rows[:MAX_REPORTED_FILES]:
+            reasons = []
+            if unit.exclusion_reason:
+                reasons.append(unit.exclusion_reason)
+            elif not selection_known:
+                reasons.append("待正式 token 規劃")
+            elif plan.sampled:
+                size = plan.included_bytes[index]
+                reasons.append(f"代表片段 {size}/{unit.prepared_bytes} bytes" if size else "未選入增刪內容")
+            else:
+                reasons.append("完整納入整理後文字")
+            if unit.asset_count:
+                reasons.append(f"內嵌資產減量 {unit.asset_count} 個")
+            path = json.dumps(unit.source, ensure_ascii=False)
+            emit(f"  {unit.status} {path}（{'、'.join(reasons)}）")
         remaining = len(rows) - MAX_REPORTED_FILES
         if remaining > 0:
             emit(f"  …另有 {remaining} 個檔案未列出")
-
-    emit_group("納入 AI 文字分析的檔案", included)
-    emit_group("排除完整內容、只提供狀態與路徑的檔案", excluded)
+    if len(excluded) > MAX_REPORTED_FILES:
+        counts = Counter(unit.exclusion_reason for _, unit in excluded)
+        emit("排除原因統計：" + "、".join(f"{reason} {count}" for reason, count in counts.items()))
 
 
 def _guidance_prefix(guidance: PromptGuidance) -> str:
@@ -1048,7 +1292,7 @@ def prompt_for(
         )
     else:
         raise ValueError(f"unknown prompt stage: {stage}")
-    return f"{common}{task}<UNTRUSTED_DATA>\n{payload}\n</UNTRUSTED_DATA>\n"
+    return f"{common}{task}<UNTRUSTED_DATA>\n{payload}{PROMPT_END}"
 
 
 def payload_capacity(
@@ -1190,76 +1434,183 @@ def build_message_plan(
         raise GitAcError("沒有可分析的 staged 變更。")
     if not final_payload_fits("", budget, guidance):
         raise GitAcError("prompt budget 過小或參考資訊過長，無法執行 final／repair 階段。")
-    full_payload = "\n\n".join(unit.text for unit in units)
-    if final_payload_fits(full_payload, budget, guidance):
+    full_payload = fitting_payload(units, prepared_size(units), budget, guidance)
+    if full_payload is not None:
         return MessagePlan(full_payload=full_payload, map_groups=())
 
     return MessagePlan(
-        full_payload=full_payload,
+        full_payload="",  # All evidence goes to map. Never keep a second concatenated copy.
         map_groups=tuple(stage_groups(units, "map", budget, guidance)),
     )
 
 
 def utf8_prefix(text: str, limit: int) -> str:
-    return text.encode("utf-8")[:max(0, limit)].decode("utf-8", errors="ignore")
+    return text[:limit].encode("utf-8")[:limit].decode("utf-8", errors="ignore") if limit > 0 else ""
 
 
 def utf8_suffix(text: str, limit: int) -> str:
-    data = text.encode("utf-8")
-    return data[-limit:].decode("utf-8", errors="ignore") if limit > 0 else ""
+    return text[-limit:].encode("utf-8")[-limit:].decode("utf-8", errors="ignore") if limit > 0 else ""
 
 
-def sample_fragments(unit: DiffUnit, limit: int = 2048) -> Iterator[tuple[str, int]]:
-    """Stable head/tail hunk fragments, each with source and original coordinates."""
-    source = json.dumps(unit.source, ensure_ascii=False)
-    # Reserve room for coordinates and repeated hunk headers, including long function names.
-    prefix = f"[來源：{source}；Git 狀態：{unit.status}；文字行 "
-    room = limit - utf8_size(prefix) - 200
-    if room < 128:
-        return
-    pieces: list[tuple[str, int]] = []
-    body: list[str] = []
-    body_size = 0
-    first = 1
+@dataclass(frozen=True, slots=True)
+class ChangeSpan:
+    start: int
+    end: int
+    first: int
+    last: int
+    hunk: str
+
+
+def change_spans(text: str, room: int) -> Iterator[ChangeSpan]:
+    """Locate contiguous, nonblank +/- rows inside hunks. Keep offsets, not copied lines."""
+    nonblank = re.compile(r"\S")
     hunk = ""
-    body_hunk = ""
-
-    def flush(last: int) -> None:
-        nonlocal body, body_size
-        if body:
-            label = f"{prefix}{first}-{last}；{body_hunk}]\n"
-            pieces.append((label + "".join(body), body_size))
-            body, body_size = [], 0
-
-    for number, line in enumerate(unit.text.splitlines(keepends=True), 1):
+    begin = first = start = number = used = 0
+    while start < len(text):
         check_analysis_time()
-        if line.startswith("@@"):
-            flush(number - 1)
-            hunk = utf8_prefix(line.strip(), 128)
-        size = utf8_size(line)
-        if size > room:
-            flush(number - 1)
-            marker = f"[單行省略；原始 {size} bytes]"
-            half = (room - utf8_size(marker) - 1) // 2
-            start, end = utf8_prefix(line, half), utf8_suffix(line, half)
-            fragment = f"{prefix}{number}-{number}；{hunk}]\n{start}{marker}{end}"
-            pieces.append((fragment, utf8_size(start) + utf8_size(end)))
-        else:
-            if body and body_size + size > room:
-                flush(number - 1)
-            if not body:
-                first, body_hunk = number, hunk
-            body.append(line)
-            body_size += size
-    flush(len(unit.text.splitlines()))
-    left, right = 0, len(pieces) - 1
-    while left <= right:
+        number += 1
+        newline = text.find("\n", start)
+        end = len(text) if newline == -1 else newline + 1
+        changed = hunk and text[start] in "+-" and nonblank.search(text, start + 1, end)
+        # Long lines are rendered separately. Only selected spans need their exact byte count.
+        size = 0
+        if changed:
+            size = end - start if end - start > room else utf8_range_size(text, start, end)
+        if used and (not changed or used + size > room):
+            yield ChangeSpan(begin, start, first, number - 1, hunk)
+            used = 0
+        if text.startswith("diff --git ", start):
+            hunk = ""
+        elif text.startswith("@@", start):
+            hunk = utf8_prefix(text[start:min(start + 128, end)].rstrip(), 128)
+        elif changed:
+            if not used:
+                begin, first = start, number
+            used += size
+        start = end
+    if used:
+        yield ChangeSpan(begin, start, first, number, hunk)
+
+
+def sample_fragments(unit: DiffUnit, limit: int = FAST_FRAGMENT_BYTES) -> Iterator[tuple[str, int]]:
+    """Start at the first change, then alternate from the end and the beginning."""
+    source = json.dumps(unit.source, ensure_ascii=False)
+    prefix = f"[來源：{source}；Git 狀態：{unit.status}；文字行 "
+    room = limit - utf8_size(prefix) - 200  # bounded hunk header and line coordinates
+    if room < 128 or unit.exclusion_reason:
+        return
+    text = unit.text
+    spans = change_spans(text, room)
+
+    def render(span: ChangeSpan) -> tuple[str, int]:
+        label = f"{prefix}{span.first}-{span.last}；{span.hunk}]\n"
+        size = utf8_range_size(text, span.start, span.end)
+        if size <= room:
+            return label + text[span.start:span.end], size
+        marker = f"[單行省略；原始 {size} bytes]"
+        half = (room - utf8_size(marker)) // 2
+        head = utf8_prefix(text[span.start:span.start + half], half)
+        tail = utf8_suffix(text[span.end - half:span.end], half)
+        return label + head + marker + tail, utf8_size(head) + utf8_size(tail)
+
+    first = next(spans, None)
+    if first is None:
+        return
+    yield render(first)
+    # Most files only contribute one fragment. Defer indexing the rest until a second pass.
+    remaining = deque(spans)
+    while remaining:
         check_analysis_time()
-        yield pieces[left]
-        left += 1
-        if left <= right:
-            yield pieces[right]
-            right -= 1
+        yield render(remaining.pop())
+        if remaining:
+            yield render(remaining.popleft())
+
+
+def grouped_indices(units: Sequence[DiffUnit], *, text_only: bool = False) -> list[int]:
+    """Give every status/file-type pair a turn before taking its second path."""
+    groups: dict[tuple[str, str], deque[int]] = {}
+    for index in sorted(range(len(units)), key=lambda i: units[i].source):
+        check_analysis_time()
+        unit = units[index]
+        if text_only and unit.exclusion_reason:
+            continue
+        path = unit.source.rpartition(" -> ")[-1] if unit.status.startswith(("R", "C")) else unit.source
+        key = (unit.status[:1], Path(path).suffix.casefold())
+        groups.setdefault(key, deque()).append(index)
+    pending = deque(groups[key] for key in sorted(groups))
+    ordered = []
+    while pending:
+        group = pending.popleft()
+        ordered.append(group.popleft())
+        if group:
+            pending.append(group)
+    return ordered
+
+
+def sample_metadata(units: Sequence[DiffUnit], ordered: Sequence[int], limit: int) -> tuple[str, int]:
+    def heading(count: int) -> str:
+        return f"[檔案狀態摘要；另有 {count} 個路徑未列出]\n"
+
+    remaining = limit - utf8_size(heading(len(units)))
+    if remaining < 0:
+        return "", len(units)
+    rows = []
+    for index in ordered:
+        check_analysis_time()
+        if remaining < 4:
+            break
+        unit = units[index]
+        row = f"{unit.status} {json.dumps(unit.source, ensure_ascii=False)}"
+        if unit.exclusion_reason:
+            row += f"（{unit.exclusion_reason}）"
+        cost = utf8_size(row) + bool(rows)
+        if cost <= remaining:
+            rows.append(row)
+            remaining -= cost
+    omitted = len(units) - len(rows)
+    return heading(omitted) + "\n".join(rows), omitted
+
+
+def prepared_size(units: Sequence[DiffUnit]) -> int:
+    return sum(unit.prepared_bytes for unit in units) + max(0, len(units) - 1) * 2
+
+
+def final_byte_capacity(limit: int, guidance: PromptGuidance | None) -> int:
+    # The payload occurs exactly once, unchanged, in both templates.
+    return limit - max(
+        utf8_size(prompt_for("final", "", guidance)),
+        utf8_size(prompt_for("repair", "", guidance, validation_error="x" * MAX_REPAIR_VALIDATION_ERROR_BYTES)),
+    )
+
+
+def complete_prompt_parts(
+    stage: str, units: Sequence[DiffUnit], guidance: PromptGuidance | None,
+) -> Iterator[str]:
+    template = prompt_for(stage, "", guidance, validation_error="" if stage == "repair" else None)
+    yield template.removesuffix(PROMPT_END)
+    for index, unit in enumerate(units):
+        if index:
+            yield "\n\n"
+        yield unit.text
+    yield PROMPT_END
+
+
+def fitting_payload(
+    units: Sequence[DiffUnit], size: int, budget: PromptBudget, guidance: PromptGuidance | None,
+) -> str | None:
+    """Check both envelopes before joining. Byte estimates cannot rule out a token fit."""
+    if isinstance(budget, int) or budget.count is utf8_size:
+        limit = budget if isinstance(budget, int) else budget.limit
+        if size > final_byte_capacity(limit, guidance):
+            return None
+    elif budget.count_parts and size > budget.limit * 3:
+        for stage, reserve in (("final", 0), ("repair", MAX_REPAIR_VALIDATION_ERROR_BYTES)):
+            if budget.count_parts(complete_prompt_parts(stage, units, guidance)) + reserve > budget.limit:
+                return None
+    else:
+        payload = "\n\n".join(unit.text for unit in units)
+        return payload if final_payload_fits(payload, budget, guidance) else None
+    return "\n\n".join(unit.text for unit in units)
 
 
 def build_fast_plan(
@@ -1269,73 +1620,67 @@ def build_fast_plan(
         raise GitAcError("沒有可分析的 staged 變更。")
     if not final_payload_fits("", budget, guidance):
         raise GitAcError("prompt budget 過小或參考資訊過長，無法執行 final／repair 階段。")
-    complete = "\n\n".join(unit.text for unit in units)
-    if final_payload_fits(complete, budget, guidance):
-        return MessagePlan(complete, (), included_bytes=tuple(utf8_size(unit.text) for unit in units))
+    prepared = prepared_size(units)
+    complete = fitting_payload(units, prepared, budget, guidance)
+    if complete is not None:
+        return MessagePlan(complete, (), included_bytes=tuple(unit.prepared_bytes for unit in units))
+
     byte_limit = budget.limit * 3 if isinstance(budget, TokenBudget) else budget
-    capacity = byte_limit - max(
-        utf8_size(prompt_for("final", "", guidance)),
-        utf8_size(prompt_for("repair", "", guidance, validation_error="x" * MAX_REPAIR_VALIDATION_ERROR_BYTES)),
+    capacity = final_byte_capacity(byte_limit, guidance)
+    ordered = grouped_indices(units)
+    text_order = grouped_indices(units, text_only=True)
+    warning = (
+        f"[快速模式代表片段；整理後 {prepared} bytes；{len(units)} 個檔案；"
+        "未提供部分不代表沒有變更。只能陳述可見證據；不得推論未提供的行為、測試結果或相容性。"
+        "此選樣不保證涵蓋所有 breaking change。]\n"
     )
-    ordered = sorted(enumerate(units), key=lambda item: item[1].source)
-    # Token budgets need a final exact check. Rebuild fairly at a smaller byte capacity if necessary.
     while capacity >= 128:
         check_analysis_time()
-        metadata_limit = min(4096, capacity // 4)
-        rows: list[str] = []
-        listed = 0
-        reserve = utf8_size(f"[檔案狀態摘要；另有 {len(units)} 個路徑未列出]\n")
-        for _, unit in ordered:
-            check_analysis_time()
-            row = f"{unit.status} {json.dumps(unit.source, ensure_ascii=False)}"
-            if unit.exclusion_reason:
-                row += f"（{unit.exclusion_reason}）"
-            if sum(utf8_size(item) + 1 for item in rows) + utf8_size(row) + 1 + reserve <= metadata_limit:
-                rows.append(row)
-                listed += 1
-        omitted_paths = len(units) - listed
-        metadata = f"[檔案狀態摘要；另有 {omitted_paths} 個路徑未列出]\n" + "\n".join(rows)
-        if utf8_size(metadata) > metadata_limit:
-            metadata = ""
-        warning = (
-            f"[快速模式代表片段；整理後 {utf8_size(complete)} bytes；{len(units)} 個檔案；"
-            "未提供部分不代表沒有變更。只能陳述可見證據；不得推論未提供的行為、測試結果或相容性。"
-            "此選樣不保證涵蓋所有 breaking change。]\n"
-        )
-        payload = warning + metadata
+        metadata, omitted_paths = sample_metadata(units, ordered, min(4096, capacity // 4))
+        parts = [warning + metadata]
+        room = capacity - utf8_size(parts[0])
         included = [0] * len(units)
-        pending = [(index, iter(sample_fragments(unit))) for index, unit in ordered if not unit.exclusion_reason]
-        while pending:
-            next_round = []
-            for index, fragments in pending:
-                check_analysis_time()
-                try:
-                    fragment, evidence_bytes = next(fragments)
-                except StopIteration:
-                    continue
-                candidate = payload + "\n\n" + fragment
-                if utf8_size(candidate) <= capacity:
-                    payload = candidate
-                    included[index] += evidence_bytes
-                next_round.append((index, fragments))
-            pending = next_round
+        lines = 0
+        pending = deque((i, sample_fragments(units[i])) for i in text_order)
+        while pending and room >= 32:
+            check_analysis_time()
+            index, fragments = pending.popleft()
+            item = next(fragments, None)
+            if item is None:
+                continue
+            fragment, evidence_bytes = item
+            cost = 2 + utf8_size(fragment)
+            if cost <= room:
+                parts.append(fragment)
+                room -= cost
+                included[index] += evidence_bytes
+                body = fragment.partition("\n")[2]
+                lines += body.count("\n") + int(not body.endswith("\n"))
+                pending.append((index, fragments))
+        payload = "\n\n".join(parts)
         if final_payload_fits(payload, budget, guidance):
-            return MessagePlan(payload, (), True, tuple(included), omitted_paths)
+            return MessagePlan(
+                payload, (), sampled=True, included_bytes=tuple(included), omitted_paths=omitted_paths,
+                sampled_lines=lines, sampled_fragments=len(parts) - 1,
+            )
         capacity //= 2
     raise GitAcError("prompt budget 無法容納快速模式的選樣說明；請縮短參考資訊。")
 
 
 def analysis_metrics(units: Sequence[DiffUnit], plan: MessagePlan, full: bool, max_calls: int, max_time: int) -> dict:
-    prepared = utf8_size("\n\n".join(unit.text for unit in units))
-    original = sum(unit.original_bytes if unit.original_bytes is not None else utf8_size(unit.text) for unit in units)
-    original += max(0, len(units) - 1) * 2
-    selected = plan.included_bytes or tuple(utf8_size(unit.text) for unit in units)
+    prepared = prepared_size(units)
+    separators = max(0, len(units) - 1) * 2
+    original = sum(unit.original_bytes if unit.original_bytes is not None else unit.prepared_bytes for unit in units)
+    selected = plan.included_bytes or tuple(unit.prepared_bytes for unit in units)
+    included = sum(selected)
     return {
         "mode": "full" if full else "fast", "max_calls": max_calls, "max_time": max_time,
-        "original_bytes": original, "prepared_bytes": prepared,
-        "included_bytes": sum(selected), "payload_bytes": utf8_size(plan.full_payload),
-        "omitted_bytes": max(0, sum(utf8_size(unit.text) for unit in units) - sum(selected)),
+        "original_bytes": original + separators, "prepared_bytes": prepared,
+        "included_bytes": included, "payload_bytes": utf8_size(plan.full_payload) if plan.sampled else prepared,
+        "omitted_bytes": max(0, prepared - separators - included),
         "sampled": plan.sampled, "omitted_paths": plan.omitted_paths,
+        "sampled_files": sum(size > 0 for size in selected) if plan.sampled else 0,
+        "sampled_lines": plan.sampled_lines, "sampled_fragments": plan.sampled_fragments,
         "assets_compacted": sum(unit.asset_count for unit in units),
     }
 
@@ -1349,25 +1694,12 @@ def report_analysis(
     if selection_known:
         emit(sizes + f"實際納入證據 {metrics['included_bytes']} bytes；省略 {metrics['omitted_bytes']} bytes。")
         emit(f"選樣：{'是' if plan.sampled else '否'}；未列路徑 {plan.omitted_paths}；資產減量 {metrics['assets_compacted']} 個。")
+        if plan.sampled:
+            emit(f"代表片段涵蓋 {metrics['sampled_files']} 個檔案、{plan.sampled_lines} 行非空白增刪內容，共 {plan.sampled_fragments} 個片段。")
     else:
         emit(sizes + "實際納入／省略／選樣：待正式 token 計數判定。")
         emit(f"資產減量 {metrics['assets_compacted']} 個；未執行 fm。")
-    selected = plan.included_bytes or tuple(utf8_size(unit.text) for unit in units)
-    for index, unit in enumerate(units[:MAX_REPORTED_FILES]):
-        reasons = []
-        if unit.exclusion_reason:
-            reasons.append(unit.exclusion_reason)
-        if unit.asset_count:
-            reasons.append(f"內嵌資產減量 {unit.asset_count} 個")
-        if not selection_known and not unit.exclusion_reason:
-            reasons.append("待正式 token 規劃")
-        elif plan.sampled and not unit.exclusion_reason:
-            reasons.append(f"代表片段 {selected[index]}/{utf8_size(unit.text)} bytes")
-        if not reasons:
-            reasons.append("完整納入整理後文字")
-        emit(f"  {json.dumps(unit.source, ensure_ascii=False)}：{'；'.join(reasons)}")
-    if len(units) > MAX_REPORTED_FILES:
-        emit(f"  …另有 {len(units) - MAX_REPORTED_FILES} 個檔案未列出")
+    report_change_selection(units, plan, emit, selection_known)
 
 
 def final_payload_fits(
@@ -1378,21 +1710,11 @@ def final_payload_fits(
     check_analysis_time()
     if isinstance(budget, TokenBudget):
         # One byte per token is a conservative allowance for the bounded error text.
+        if not prompt_fits(prompt_for("final", payload, guidance), budget):
+            return False
         repair = prompt_for("repair", payload, guidance, validation_error="")
-        return (
-            prompt_fits(prompt_for("final", payload, guidance), budget)
-            and budget.count(repair) + MAX_REPAIR_VALIDATION_ERROR_BYTES <= budget.limit
-        )
-    final_size = utf8_size(prompt_for("final", payload, guidance))
-    repair_size = utf8_size(
-        prompt_for(
-            "repair",
-            payload,
-            guidance,
-            validation_error="x" * MAX_REPAIR_VALIDATION_ERROR_BYTES,
-        )
-    )
-    return max(final_size, repair_size) <= budget
+        return budget.count(repair) + MAX_REPAIR_VALIDATION_ERROR_BYTES <= budget.limit
+    return utf8_size(payload) <= final_byte_capacity(budget, guidance)
 
 
 def invoke_with_budget(
@@ -1762,7 +2084,9 @@ def run_model_process(
 def configured_prompt_budget(backend: str, afm: AfmBackend | None = None) -> PromptBudget:
     if backend == "afm":
         # Estimate uses byte length as a conservative token approximation, without fm.
-        return TokenBudget(afm.count_tokens if afm is not None else utf8_size)
+        if afm is None:
+            return TokenBudget(utf8_size)
+        return TokenBudget(afm.count_tokens, count_parts=afm.count_parts)
     if backend != "aichat":
         return PROMPT_BUDGET
     raw = os.environ.get("GIT_AC_AICHAT_PROMPT_BYTES", str(DEFAULT_AICHAT_PROMPT_BYTES))
@@ -1813,6 +2137,40 @@ class AfmBackend:
         except OSError as exc:
             raise GitAcError(f"無法執行 fm {label}檢查。") from exc
 
+    @staticmethod
+    def count_parts(parts: Iterator[str]) -> int:
+        """Feed one complete prompt to one tokenizer without a giant intermediate string."""
+        check_analysis_time()
+        try:
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+                def feed() -> None:
+                    with writer:
+                        for part in parts:
+                            for offset in range(0, len(part), 65536):
+                                check_analysis_time()
+                                writer.write(part[offset:offset + 65536].encode("utf-8"))
+
+                with subprocess.Popen(
+                    ["fm", "count-tokens", "--quiet"], stdin=reader, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                ) as process:
+                    reader.close()
+                    # Enforce the deadline even if fm stops reading stdin.
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        pending = pool.submit(feed)
+                        stdout, _ = communicate_process(process, None, 10)
+                        pending.result()
+                    return AfmBackend.parse_token_count(process.returncode, stdout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise GitAcError("fm token 計算失敗或逾時（10 秒）；未送出此批次的生成請求。") from exc
+
+    @staticmethod
+    def parse_token_count(returncode: int, stdout: str) -> int:
+        if returncode != 0 or not re.fullmatch(r"[0-9]+", stdout.strip()):
+            raise GitAcError("fm token 計算失敗或回傳無效數字；未送出此批次的生成請求。")
+        return int(stdout.strip())
+
     def count_tokens(self, prompt: str) -> int:
         key = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         if key in self.token_counts:
@@ -1821,9 +2179,7 @@ class AfmBackend:
             result = run_model_process(["fm", "count-tokens", "--quiet"], input=prompt, timeout=10)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise GitAcError("fm token 計算失敗或逾時（10 秒）；未送出此批次的生成請求。") from exc
-        if result.returncode != 0 or not re.fullmatch(r"[0-9]+", result.stdout.strip()):
-            raise GitAcError("fm token 計算失敗或回傳無效數字；未送出此批次的生成請求。")
-        count = int(result.stdout.strip())
+        count = self.parse_token_count(result.returncode, result.stdout)
         self.token_counts[key] = count
         return count
 
@@ -2143,7 +2499,14 @@ def commit_message(
                 "請人工檢查 repository。"
             )
         raise GitAcError(f"Git commit 階段失敗（exit code {result.returncode}）；staged 內容已保留。")
-    return result.stdout.strip()
+    output = result.stdout.strip()
+    lines = output.splitlines()
+    limit = 2 + MAX_REPORTED_FILES  # commit title, shortstat and file details
+    if len(lines) > limit:
+        return "\n".join(lines[:limit] + [
+            f" …另有 {len(lines) - limit} 行未列出，完整摘要請執行 git show --summary --oneline HEAD",
+        ])
+    return output
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2235,14 +2598,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def retry_command(args: argparse.Namespace) -> str:
+def retry_command(args: argparse.Namespace, *, max_time: int | None = None) -> str:
     flags: list[str] = []
     if args.full:
         flags.append("-f")
     if args.max_calls is not None:
         flags.extend(["-n", str(args.max_calls)])
-    if args.max_time is not None:
-        flags.extend(["-T", str(args.max_time)])
+    seconds = max_time if max_time is not None else args.max_time
+    if seconds is not None:
+        flags.extend(["-T", str(seconds)])
     if args.reword:
         flags.append("--reword")
     if args.backend:
@@ -2453,9 +2817,10 @@ def report_estimate(
     estimate_available = selection.name != "afm" or final_payload_fits("", budget, guidance)
     plan = (
         (build_message_plan if full else build_fast_plan)(units, budget=budget, guidance=guidance)
-        if estimate_available else MessagePlan("\n\n".join(unit.text for unit in units), ())
+        if estimate_available else MessagePlan("", ())
     )
-    size = utf8_size(plan.full_payload)
+    metrics = analysis_metrics(units, plan, full, max_calls, max_time)
+    size = metrics["payload_bytes"]
     scale, recommendation = estimate_recommendation(
         included_files=len(included),
         changed_lines=changed_lines,
@@ -2467,7 +2832,7 @@ def report_estimate(
 
     emit("git ac 估算結果：")
     report_analysis(
-        units, plan, analysis_metrics(units, plan, full, max_calls, max_time), emit,
+        units, plan, metrics, emit,
         selection_known=estimate_available,
     )
     emit(f"  Backend：{selection.name}（{selection.backend_source}）")
@@ -2517,16 +2882,19 @@ def execute_selected_snapshot(
     raw_backend: Backend | None,
     *,
     simulated: bool,
+    timing: AnalysisProgress,
 ) -> int:
+    timing.begin("列舉與分類檔案")
     changes = list_changes(repo, source, environment)
-    units = build_diff_units(repo, changes, source, environment)
+    timing.update(f"（共 {len(changes)} 個檔案）")
+    units = build_diff_units(repo, changes, source, environment, progress=timing)
     ensure_diff_source_unchanged(repo, source, environment)
+    timing.begin("規劃分析內容與計算預算")
     if args.estimate:
         if simulated:
             print("目前沒有 staged 變更；以下以暫存 index 模擬 git add -A，真實 index 不會改變。")
         if source.description:
             print(source.description)
-        report_change_selection(changes, units, print)
         report_estimate(
             units,
             selection,
@@ -2537,6 +2905,7 @@ def execute_selected_snapshot(
             max_calls=effective_max_calls(args, selection.name),
             max_time=args.max_time or (FULL_MAX_TIME if args.full else FAST_MAX_TIME),
         )
+        timing.finish()
         return 0
 
     if raw_backend is None:
@@ -2546,7 +2915,6 @@ def execute_selected_snapshot(
         progress("目前沒有 staged 變更；以下以暫存 index 模擬 git add -A，真實 index 不會改變。")
     if source.description:
         progress(source.description)
-    report_change_selection(changes, units, progress)
     max_calls = effective_max_calls(args, selection.name)
     budget = configured_prompt_budget(
         selection.name, raw_backend if isinstance(raw_backend, AfmBackend) else None,
@@ -2564,6 +2932,7 @@ def execute_selected_snapshot(
         destination = "OpenAI" if selection.name == "codex" else "Claude Code"
         progress(f"資料去向：完整分析 diff 與使用者參考資訊會傳送至 {destination}。")
 
+    timing.begin("生成與驗證提交訊息")
     backend = CallBudgetBackend(raw_backend, max_calls, progress)
     backend.analysis_metrics = metrics
     try:
@@ -2613,7 +2982,9 @@ def execute_selected_snapshot(
                 ) from repaired_error
     finally:
         progress(f"模型呼叫次數：{backend.calls_used}")
+        timing.calls_reported = True
     ensure_diff_source_unchanged(repo, source, environment)
+    timing.finish()
 
     if args.preview:
         print(message, end="")
@@ -2633,11 +3004,22 @@ def execute_selected_snapshot(
 def execute(args: argparse.Namespace) -> int:
     if args.max_calls is not None and not args.full:
         raise GitAcError("-n／--max-calls 僅適用完整模式；請加上 -f。")
-    with analysis_time_limit(args.max_time or (FULL_MAX_TIME if args.full else FAST_MAX_TIME)):
-        return execute_analysis(args)
+    limit = args.max_time or (FULL_MAX_TIME if args.full else FAST_MAX_TIME)
+    timing = AnalysisProgress()
+    with analysis_time_limit(limit):
+        try:
+            return execute_analysis(args, timing)
+        except AnalysisTimeoutError as exc:
+            now = time.monotonic()
+            if not timing.calls_reported:
+                print("模型呼叫次數：0", file=sys.stderr)
+            raise AnalysisTimeoutError(
+                f"{exc}\n逾時階段：{timing.phase}{timing.detail}，"
+                f"本階段 {now - timing.phase_start:.1f} 秒，總計 {now - timing.started:.1f}/{limit} 秒。"
+            ) from exc
 
 
-def execute_analysis(args: argparse.Namespace) -> int:
+def execute_analysis(args: argparse.Namespace, timing: AnalysisProgress) -> int:
     if args.estimate and args.preview:
         raise GitAcError("-e／--estimate 不可與 -p 同時使用。")
     guidance = build_prompt_guidance(args)
@@ -2645,66 +3027,41 @@ def execute_analysis(args: argparse.Namespace) -> int:
     selection = resolve_backend_selection(args.backend, args.model, config)
     effective_max_calls(args, selection.name)
     configured_prompt_budget(selection.name)
+    timing.begin("檢查 Git 變更")
     repo = find_repository()
-    if args.reword:
-        source = head_diff_source(repo)
-        raw_backend = None if args.estimate else build_backend(selection, repo, model_timeout())
-        return execute_selected_snapshot(
-            args,
-            repo,
-            None,
-            source,
-            selection,
-            guidance,
-            raw_backend,
-            simulated=False,
-        )
-    staged = has_staged_changes(repo)
-    worktree_changed = has_worktree_changes(repo) if not staged else True
-    if not staged and not worktree_changed:
-        print("沒有可提交的變更。")
-        return 0
-    raw_backend = None if args.estimate else build_backend(selection, repo, model_timeout())
-    if staged:
-        source = staged_diff_source(repo)
-        return execute_selected_snapshot(
-            args,
-            repo,
-            None,
-            source,
-            selection,
-            guidance,
-            raw_backend,
-            simulated=False,
-        )
-    if args.preview or args.estimate:
-        with simulated_staged_environment(repo) as environment:
-            source = staged_diff_source(repo, environment)
-            return execute_selected_snapshot(
-                args,
-                repo,
-                environment,
-                source,
-                selection,
-                guidance,
-                raw_backend,
-                simulated=True,
-            )
+    reword_source = head_diff_source(repo) if args.reword else None
+    staged = False
+    if reword_source is None:
+        staged = has_staged_changes(repo)
+        if not staged and not has_worktree_changes(repo):
+            print("沒有可提交的變更。")
+            return 0
 
-    run_git(repo, ["add", "-A"])
-    if not has_staged_changes(repo):
-        raise GitAcError("自動 staging 後仍沒有可分析的 staged 變更。")
-    source = staged_diff_source(repo)
-    return execute_selected_snapshot(
-        args,
-        repo,
-        None,
-        source,
-        selection,
-        guidance,
-        raw_backend,
-        simulated=False,
-    )
+    raw_backend = None
+    if not args.estimate:
+        timing.begin("檢查 backend")
+        raw_backend = build_backend(selection, repo, model_timeout())
+    if reword_source is not None:
+        return execute_selected_snapshot(
+            args, repo, None, reword_source, selection, guidance, raw_backend, simulated=False, timing=timing,
+        )
+
+    simulated = not staged and (args.preview or args.estimate)
+    if staged:
+        timing.begin("讀取 staged snapshot")
+    elif simulated:
+        timing.begin("以暫存 index 模擬 git add -A")
+    else:
+        timing.begin("執行 git add -A")
+        run_git(repo, ["add", "-A"])
+        if not has_staged_changes(repo):
+            raise GitAcError("自動 staging 後仍沒有可分析的 staged 變更。")
+
+    with simulated_staged_environment(repo) if simulated else nullcontext() as environment:
+        source = staged_diff_source(repo, environment)
+        return execute_selected_snapshot(
+            args, repo, environment, source, selection, guidance, raw_backend, simulated=simulated, timing=timing,
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2714,10 +3071,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "config":
             return execute_config_command(args)
         return execute(args)
+    except KeyboardInterrupt:
+        print("git ac: 已取消，請確認 Git 狀態。", file=sys.stderr)
+        return 130
     except GitAcError as exc:
         print(f"git ac: {exc}", file=sys.stderr)
         if args.command != "config":
-            print(f"可重試：{retry_command(args)}", file=sys.stderr)
+            seconds = None
+            if isinstance(exc, AnalysisTimeoutError):
+                limit = args.max_time or (FULL_MAX_TIME if args.full else FAST_MAX_TIME)
+                seconds = max(FULL_MAX_TIME, 2 * limit)
+            print(f"可重試：{retry_command(args, max_time=seconds)}", file=sys.stderr)
         return 1
 
 

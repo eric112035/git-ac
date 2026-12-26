@@ -21,6 +21,8 @@ if args == ["available", "--model", "system"]:
     reasons = {"disabled": "Apple Intelligence disabled", "download": "Model download not ready", "unsupported": "Device not eligible"}
     print(reasons.get(mode, "System model available"))
     raise SystemExit(1 if mode in reasons else 0)
+if args == ["count-tokens", "--quiet"] and mode == "token-stalled":
+    time.sleep(30)
 prompt = sys.stdin.read()
 tokens = len(prompt)  # Deliberately conservative for offline contract tests.
 if args == ["count-tokens", "--quiet"]:

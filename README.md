@@ -176,7 +176,7 @@ git ac -r -t fix -m "補充原 commit 的設計理由"
 
 - ignored 檔案不會被加入；binary、lockfile、minified 與刪除檔案只提供狀態及路徑，不展開完整內容。
 - 模型只能回傳文字，不能操作目標 repository 或呼叫工具。
-- 模型處理期間 staged snapshot 改變時會中止；backend 或 commit 失敗時保留 staged 內容。
+- 若讀取 diff 或模型處理期間 staged snapshot 改變，git-ac 會中止分析。Backend 或 commit 失敗時保留 staged 內容。
 - 格式 repair 最多呼叫相同 backend／model 一次，不會把首次無效輸出交回模型或切換服務。
 - Codex／Claude 的 diff 與 `--message` 會送往對應雲端；aichat 的資料去向由使用者設定決定。
 - Backend 收到的是 git-ac 經 stdin 傳入的 UTF-8 純文字 prompt，不是 chat `messages` JSON；其共同結構、各階段差異與實際範例請見 Wiki。
@@ -186,9 +186,17 @@ git ac -r -t fix -m "補充原 commit 的設計理由"
 
 ## 大型變更與逾時
 
-`git ac` 預設快速模式，不需額外參數。整理後內容能同時放入 final 與預留 repair 時全部納入；超量時 metadata 最多占可用容量四分之一且不超過 4 KiB，其餘依路徑穩定排序輪流選取各檔案首尾片段，每片最多 2 KiB。會揭露未列路徑與省略量；快速模式不保證涵蓋所有 breaking change，可用 `-p` 審視。
+大量圖片和文字混合提交時，git-ac 先用 Git 批次辨識二進位變更，最多同時讀取 8 份逐檔 diff，再依原始檔案順序整理證據。此設定適用於正式提交、預覽、估算與 reword，不需額外參數。模型呼叫仍依序執行。
 
-兩種模式保留 3 行 diff context，將超過 1 KiB、可驗證解碼的單行媒體 Base64 data URI 改成 MIME、解碼大小及 SHA-256 描述，保留新增／刪除／未變更標記。只有分析版本 `.gitattributes` 的 `linguist-generated` 為 set／true 才只提供路徑與狀態；未標記的 dist／build 手寫檔案仍分析。一般／preview 使用對應 index 屬性，reword 使用被分析 commit 屬性。
+進度寫到 stderr，包含 staging、分類、讀取與整理、預算規劃和模型生成。讀取時會顯示已處理數量，完成後列出各階段及總耗時。納入和排除清單各顯示前 10 筆，正式提交的 Git 摘要最多顯示前 12 行。顯示上限不影響提交範圍，可用 `git show --summary --oneline HEAD` 查看檔案異動摘要。
+
+若已達總時間上限，先看逾時階段與模型呼叫次數。模型呼叫為 0 時，可先用 `git ac -e -T 300` 檢查前處理耗時，不消耗模型額度。重試前請確認 `git diff --cached --stat` 符合預期，已完成的自動 staging 會保留。詳見[逾時排查](https://github.com/eric112035/git-ac/wiki/Troubleshooting#分析總時間到期)。
+
+`git ac` 預設使用快速模式。整理後內容能同時放入 final 與預留的 repair 時全部納入。超量時，檔案狀態摘要最多占可用容量四分之一且不超過 4 KiB。其餘空間按 Git 狀態與副檔名分組，輪流選取各檔案實際新增或刪除的非空白行，略過 diff 檔頭與未變更的上下文。每片含來源與座標最多 1 KiB，超長行保留首尾並標示省略。
+
+選樣時，診斷會列出片段涵蓋的檔案數、非空白增刪行數、片段數與省略量。快速模式可能漏掉 breaking change。可用 `git ac -p` 預覽訊息，或先用 `git ac -f -e` 估算完整分析的呼叫需求。
+
+兩種模式都以 `--unified=3` 讀取 diff，將超過 1 KiB、可驗證解碼的單行媒體 Base64 data URI 改成 MIME、解碼大小及 SHA-256 描述，保留新增／刪除／未變更標記。只有分析版本 `.gitattributes` 的 `linguist-generated` 為 set／true 才只提供路徑與狀態，未標記的 dist／build 手寫檔案仍分析。一般／preview 使用對應 index 屬性，reword 使用被分析 commit 屬性。
 
 |模式／參數|行為|
 |---|---|
@@ -210,7 +218,7 @@ GIT_AC_MODEL_TIMEOUT=240 git ac --backend aichat -T 300 -p
 
 `-e` 不需要可用的 `fm`，AFM 的批次數是保守估算；實際 token 檢查、reduce、拆批重試或格式 repair 都可能使呼叫數不同。
 
-2026-10-11，以目前 Gemma 完成新模式 24／24 次合成驗收：快速模式 21 次各只呼叫一次，完整大型案例三次各呼叫 10 次。詳細案例、耗時與限制見 [模式驗收](https://github.com/eric112035/git-ac/wiki/Architecture-and-Development#快速完整模式驗收2026-10-11)。
+2026-12-26 使用 aichat／Qwen4 完成 24／24 次合成驗收。快速模式 21 次各生成一次，完整大型案例三次各生成 10 次。案例、耗時與限制見[快速選樣品質驗收](https://github.com/eric112035/git-ac/wiki/Architecture-and-Development#快速選樣品質驗收)。
 
 ## 更新
 

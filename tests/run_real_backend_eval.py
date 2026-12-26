@@ -233,8 +233,9 @@ def covered_facts(message: str, expected: tuple[str, ...]) -> set[str]:
     covered = set(FACT_RE.findall(message)) & set(expected)
     if expected and expected[0] in message and expected[-1] in message:
         start = message.index(expected[0])
-        end = message.index(expected[-1], start) + len(expected[-1])
-        if re.search(r"(?:到|至|～|~|–|—)", message[start:end]):
+        # Tail samples can mention the final marker before the first one.
+        end = message.find(expected[-1], start)
+        if end >= 0 and re.search(r"(?:到|至|～|~|–|—)", message[start:end]):
             covered.update(expected)
     return covered
 

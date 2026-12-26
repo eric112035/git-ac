@@ -51,7 +51,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("單行省略", plan.full_payload)
         self.assertIn("未提供部分", plan.full_payload)
         for unit in units:
-            self.assertTrue(all(ac.utf8_size(text) <= 2048 for text, _ in ac.sample_fragments(unit)))
+            self.assertTrue(all(ac.utf8_size(text) <= 1024 for text, _ in ac.sample_fragments(unit)))
         self.assertNotIn("�", plan.full_payload)
 
     def test_metadata_is_capped_and_omitted_paths_are_disclosed(self):
@@ -242,5 +242,14 @@ class ModeIntegrationTests(unittest.TestCase):
         event = json.loads(trace.read_text())
         self.assertEqual(event["analysis"]["mode"], "fast")
         self.assertEqual(event["analysis"]["max_calls"], 2)
+        stats = event["analysis"]
+        self.assertEqual(stats["sampled_files"], 1)
+        self.assertGreater(stats["sampled_fragments"], 1)
+        self.assertGreater(stats["sampled_lines"], stats["sampled_fragments"])
+        self.assertIn(
+            f"代表片段涵蓋 1 個檔案、{stats['sampled_lines']} 行非空白增刪內容，共 {stats['sampled_fragments']} 個片段。",
+            result.stderr,
+        )
+        self.assertNotIn("代表片段涵蓋", result.stdout)
         self.assertNotIn("prompt", event)
         self.assertNotIn("content\\n", trace.read_text())
